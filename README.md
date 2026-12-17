@@ -133,3 +133,37 @@ This executes real trades with real money once `DRY_RUN=false`. Test
 thoroughly on a demo account first. Nothing here is financial advice, and
 you are responsible for validating the parser against your channel's
 actual signal format before going live.
+
+## Telegram signal validation
+
+The engine ignores common performance reports, completed-trade messages
+and conflicting directions. It treats slash lists ending in pips as distances
+from the entry midpoint. For example, a gold BUY at 4000 with
+`TP 100/200 PIPS` yields 4010 and 4020 using 0.1 per pip. A relative
+target without an entry is rejected. Check the channel's pip convention.
+
+Both paper and live paths check stop and target direction and require a
+broker quote. `MAX_SIGNAL_DISTANCE_PCT` defaults to 3. Each entry boundary,
+stop and target must be within that percentage of the ask for BUY or bid
+for SELL. This is a configurable sanity check, not a volatility model.
+It may reject legitimate distant targets. A zero market stop buffer still
+rejects stops already reached. Monitoring starts before optional snapshot
+and notification calls. Contextless close requests with a channel ID can
+only select that channel's trades.
+
+### Optional local AI check
+
+Leave `LOCAL_SIGNAL_MODEL` empty for rule-based operation. To enable the
+additional filter, run Ollama on the bot host with a locally installed
+chat model and set the variable to its model name. The bot sends candidate
+post text to 127.0.0.1 port 11434. Use a trusted local-only model and
+service. Only a valid positive JSON decision allows normal validation to
+continue. The model cannot supply prices or submit orders. An unavailable
+model, invalid response or five-second timeout skips the signal. This can
+add latency and cause missed trades. Explicit cancellations bypass the model.
+
+Test with a separate demo account and DRY_RUN=true before deployment.
+Review ignored messages, price rejections, cancellations and channel
+formats. Dry runs do not submit orders or prove fill quality. Existing
+journals are unchanged. Historical simulator labels require independent
+validation before reuse.

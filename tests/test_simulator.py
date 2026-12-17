@@ -139,3 +139,14 @@ async def test_sim_trailing_not_armed_until_activation_distance():
     await sim.check_once()
 
     assert journal.closes == [("sim1", -12.0)]  # full stop loss, trail never armed
+
+
+@pytest.mark.parametrize("side,sl,tp", [
+    (Direction.BUY, 3990, 100), (Direction.SELL, 3990, 3980),
+    (Direction.BUY, 3990, 4000), (Direction.SELL, 4010, 4020),
+])
+def test_inverted_levels_never_enter_journal(side, sl, tp):
+    journal = FakeJournal()
+    sim = SignalSimulator(FakeBroker((4000, 4001)), journal, pip_size=0.1)
+    sim.add(-1, "XAUUSD", side, 4000, sl, tp, "test")
+    assert not journal.opens

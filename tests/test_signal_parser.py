@@ -387,3 +387,27 @@ def test_bare_target_keeps_its_price_not_eaten_as_index():
     signal = make_parser().parse("gold sell 4140\nstop 4150\nTarget 4126.7")
     assert signal is not None
     assert signal.take_profits == [4126.7]
+
+
+@pytest.mark.parametrize("text", [
+    "Gold buy - 100+Pips", "Weekly performance\nGold sell 4050\nSL 4060",
+    "GOLD buy 4050 TP1 hit", "Gold buy 4050\nSL 100 PIPS",
+    "Gold buy 4050\nGold sell 4040", "GOLD selling 4300",
+    "Gold sell now SL 4020 TP 100/200 pips",
+    "Gold buy 4100\nMove SL to entry", "Gold buy 4050\nJoin VIP",
+])
+def test_non_orders_and_ambiguous_units_are_rejected(text):
+    assert SignalParser().parse(text) is None
+
+
+@pytest.mark.parametrize("side,targets", [
+    ("BUY", [4010, 4020]), ("SELL", [3990, 3980]),
+])
+def test_pip_list_uses_zone_midpoint(side, targets):
+    text = f"Gold {side} 4004-3996\nTP1 100 / 200PIPS"
+    assert SignalParser().parse(text).take_profits == targets
+
+
+def test_absolute_and_relative_targets_keep_message_order():
+    parsed = SignalParser().parse("Gold buy 4000\nTP 50 pips\nTP 4010/20")
+    assert parsed.take_profits == [4005, 4010, 4020]
