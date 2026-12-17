@@ -1,4 +1,4 @@
-from pydantic import model_validator
+from pydantic import Field, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
@@ -47,6 +47,9 @@ class Settings(BaseSettings):
 
     # Safety
     dry_run: bool = True
+    local_signal_model: str = ""  # opt-in local Ollama classifier
+    # Maximum distance of any quoted level from bid/ask, in percent.
+    max_signal_distance_pct: float = Field(default=3.0, gt=0, lt=100)
     max_open_positions: int = 3
     # Refuse to trade a signal when no stop loss could be parsed from it -
     # a naked position from a misread message is worse than a missed trade.

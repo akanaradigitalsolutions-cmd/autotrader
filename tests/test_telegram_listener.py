@@ -28,7 +28,8 @@ except ImportError:
             self.pattern = pattern
 
     class FloodWaitError(Exception):
-        def __init__(self, seconds=0):
+        def __init__(self, request, capture=0):
+            seconds = capture
             self.seconds = seconds
             super().__init__(f"A wait of {seconds} seconds is required")
 
@@ -228,7 +229,7 @@ async def test_watchdog_waits_out_floodwait_without_restarting(monkeypatch):
         probes["count"] += 1
         if probes["count"] >= flood_probes:
             await asyncio.get_running_loop().create_future()  # park forever
-        raise tl.FloodWaitError(seconds=0)
+        raise tl.FloodWaitError(request=None, capture=0)
 
     client.get_me = flooding_get_me
 

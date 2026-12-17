@@ -530,7 +530,7 @@ async def test_fallback_stop_loss_lets_a_no_sl_signal_trade():
 async def test_immediate_entry_market_fills_instead_of_pending():
     # Price below a SELL zone would normally place a pending limit; with
     # immediate_entry it markets in now instead.
-    broker = FakeBroker(bid=4300, ask=4300)
+    broker = FakeBroker(bid=4312, ask=4312)
     engine = TradingEngine(
         make_settings(immediate_entry=True), SignalParser(), broker
     )
@@ -810,7 +810,7 @@ async def test_market_entry_allowed_with_room_to_the_stop():
 
 
 @pytest.mark.asyncio
-async def test_guard_can_be_disabled():
+async def test_zero_buffer_still_rejects_crossed_stop():
     broker = FakeBroker(bid=4148, ask=4148.2)  # at the stop
     engine = TradingEngine(
         make_settings(immediate_entry=False, market_entry_min_stop_pips=0),
@@ -819,8 +819,8 @@ async def test_guard_can_be_disabled():
 
     await engine.handle_message(SELL_NOW_SIGNAL)
 
-    # Guard off -> it places the order (broker would reject invalid stops itself).
-    assert len(broker.placed_orders) >= 1
+    # Zero removes the extra buffer, not the stop-direction check.
+    assert not broker.placed_orders
 
 
 class FakeSimulator:
@@ -1078,3 +1078,77 @@ async def test_no_notification_when_nothing_opens():
     await engine.handle_message(SELL_SIGNAL, source=-100)
 
     assert sent == []  # no trade opened -> no notification
+
+
+@pytest.mark.asyncio
+async def test_slow_notification_cannot_prevent_breakeven_registration(monkeypatch):
+    monkeypatch.setattr(engine_mod, "BROKER_CALL_TIMEOUT_SECONDS", 0.1)
+    broker = FakeBroker(bid=4316, ask=4316.2)
+    monitor = PositionMonitor(broker, interval=0)
+    started = asyncio.Event()
+
+    async def slow_notify(message):
+        started.set()
+        await asyncio.Event().wait()
+
+    engine = TradingEngine(
+        make_settings(), SignalParser(), broker,
+        position_monitor=monitor, trade_notify=slow_notify,
+    )
+    await engine.handle_message(SELL_SIGNAL)
+    assert started.is_set()
+    assert len(broker.placed_orders) == 3
+    assert monitor._managed[0].runner_ids == ["2", "3"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("source", [-100, -200])
+@pytest.mark.parametrize("message", [
+    "Gold buy - 100+Pips", "Gold buy 130", "Gold sell 4316 SL 4320 TP 4300/100",
+    "Gold sell 4316 SL 4310 TP 4300", "Gold buy 4316 SL 4300 TP 4320 TP 4310",
+    "Gold buy 4316 SL 3000 TP 4320",
+])
+async def test_bad_levels_blocked_for_live_and_paper(source, message):
+    broker = FakeBroker(4316, 4316.2)
+    sim = FakeSimulator()
+    engine = TradingEngine(
+        make_settings(simulate_only_channels="-100", fallback_stop_loss_pips=120,
+                      simulate_skipped_signals=True),
+        SignalParser(), broker, simulator=sim,
+    )
+    await engine.handle_message(message, source=source)
+    assert not broker.placed_orders and not sim.added
+
+
+@pytest.mark.asyncio
+async def test_immediate_entry_rejects_already_passed_target():
+    broker = FakeBroker(4300, 4300)
+    engine = TradingEngine(make_settings(immediate_entry=True), SignalParser(), broker)
+    await engine.handle_message(SELL_SIGNAL)
+    assert not broker.placed_orders
+
+
+@pytest.mark.asyncio
+async def test_reports_and_other_channels_cannot_flatten_trade():
+    broker = FakeBroker(4316, 4316.2)
+    engine = TradingEngine(make_settings(), SignalParser(), broker)
+    await engine.handle_message(SELL_SIGNAL, source=-1)
+    assert broker.placed_orders
+    await engine.handle_message("Daily recap: close at entry", source=-1)
+    await engine.handle_message("close at entry", source=-2)
+    await engine.handle_message(SELL_SIGNAL + "\ncancel", source=-2)
+    assert not broker.closed
+
+
+@pytest.mark.asyncio
+async def test_classifier_outage_skips_order(monkeypatch):
+    from bot import message_filter
+
+    def offline(*args):
+        raise ConnectionError()
+
+    monkeypatch.setattr(message_filter, "_classify", offline)
+    broker = FakeBroker(4316, 4316.2)
+    engine = TradingEngine(make_settings(local_signal_model="test"), SignalParser(), broker)
+    await engine.handle_message(SELL_SIGNAL)
+    assert not broker.placed_orders

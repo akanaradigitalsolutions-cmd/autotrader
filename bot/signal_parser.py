@@ -14,7 +14,7 @@ SYMBOL_ALIASES = {
 # The trailing letter may be repeated ("selll", "buyy") and no trailing word
 # boundary is required, so a fat-fingered direction word still parses. A
 # leading boundary is kept so it doesn't match mid-word.
-DIRECTION_PATTERN = re.compile(r"\b(BUY+|SELL+|LONG+|SHORT+)", re.IGNORECASE)
+DIRECTION_PATTERN = re.compile(r"\b(BUY+|SELL+|LONG+|SHORT+)\b", re.IGNORECASE)
 SYMBOL_PATTERN = re.compile(
     r"\b(" + "|".join(re.escape(k) for k in SYMBOL_ALIASES) + r")\b", re.IGNORECASE
 )
@@ -43,18 +43,31 @@ SL_PATTERN = re.compile(
 # when it's followed by a non-digit, so a bare "Target 4152" keeps 4152 as
 # the price instead of eating its first digit as an index.
 TP_ORDINAL = r"(?:\s*\d{1,2}\s*(?:ST|ND|RD|TH)\b)?"
-TP_LABEL = r"(?:T\s*/?\s*P\d?|TAKE\s*PROFIT\d?|TARGETS?(?:\s*\d(?=\D))?)"
+TP_LABEL = r"(?:T\s*/?\s*P\d?|TAKE\s*PROFITS?\d?|TARGETS?(?:\s*\d(?=\D))?)"
+# Consume the entire list and its unit together. Otherwise a regex can
+# backtrack and turn "100/200PIPS" into the absolute prices "100/20".
 TP_PATTERN = re.compile(
     r"\b" + TP_LABEL + TP_ORDINAL + r"[^\d\n]{0,20}"
-    r"(\d{3,5}(?:\.\d+)?(?:\s*/\s*\d{1,5}(?:\.\d+)?)*)(?!\s*PIPS?)",
+    r"(\d+(?:\.\d+)?(?:[ \t]*/[ \t]*\d+(?:\.\d+)?)*)"
+    r"[ \t]*(PIPS?\b)?(?![\d.]|[ \t]*(?:/|PIPS?\b|%))",
     re.IGNORECASE,
 )
-# Relative TPs, e.g. "TP 1st: 70PIPS" - a distance from entry, not a price.
-TP_PIPS_PATTERN = re.compile(
-    r"\b" + TP_LABEL + TP_ORDINAL + r"[^\d\n]{0,20}"
-    r"(\d{1,4}(?:\.\d+)?)\s*PIPS?\b",
-    re.IGNORECASE,
+REPORT = re.compile(
+    r"\b(?:performance|recap|summary|scoreboard|results?|total\s+(?:profit|loss|pips?)|"
+    r"(?:daily|weekly|monthly)\s+report|(?:tp\s*\d*|sl|target)\s*(?:hit|reached|achieved))\b"
+    r"|\d\s*\+\s*pips?\b|\+\s*\d+(?:\.\d+)?\s*pips?\b", re.I
 )
+UPDATE = re.compile(
+    r"\b(?:move\s+(?:sl|stop)|book\s+profit|secure\s+profit|subscribe|join\s+vip|"
+    r"waiting\s+for\s+confirmation)\b", re.I
+)
+NON_PRICE = re.compile(r"[ \t]*(?:\+?[ \t]*pips?\b|%)", re.I)
+
+
+def is_report(text: str) -> bool:
+    return bool(REPORT.search(text))
+
+
 # "Enter immediately" phrasing: "sell NOW", "at market", "market order",
 # "instant(ly)", "mkt". Deliberately does NOT match a bare "market" on its
 # own, so ordinary words like "Money Management" never trigger it.
@@ -120,7 +133,7 @@ class SignalParser:
         self.allowed_symbol = allowed_symbol.upper()
 
     def parse(self, text: str) -> Optional[TradeSignal]:
-        if not text:
+        if not text or is_report(text) or UPDATE.search(text):
             return None
 
         # Strip thousands separators between digits ("4,118" -> "4118"); a
@@ -143,28 +156,42 @@ class SignalParser:
         is_buy = direction_raw.startswith("BUY") or direction_raw.startswith("LONG")
         direction = Direction.BUY if is_buy else Direction.SELL
 
+        if any(m.group(1).upper().startswith(("BUY", "LONG")) != is_buy
+               for m in DIRECTION_PATTERN.finditer(text)):
+            return None
         entry_low, entry_high = self._parse_entry_zone(text, direction_match)
+        # A pip count on a direction line must never become a market order.
+        direction_line = text[direction_match.end():].partition("\n")[0]
+        before_levels = re.split(r"\b(?:tp\d*|take\s*profits?|targets?|sl|stop)\b", direction_line, maxsplit=1, flags=re.I)[0]
+        if re.search(r"\d[ \t]*(?:pips?\b|%)", before_levels, re.I):
+            return None
+        explicit = ENTRY_PATTERN.search(text)
+        if explicit and NON_PRICE.match(text, explicit.end()):
+            return None
         entry = round((entry_low + entry_high) / 2, 2) if entry_low is not None else None
 
         stop_loss = None
         sl_match = SL_PATTERN.search(text)
         if sl_match:
+            if NON_PRICE.match(text, sl_match.end()):
+                return None
             stop_loss = float(sl_match.group(1))
 
         take_profits: list[float] = []
-        for token in TP_PATTERN.findall(text):
-            take_profits.extend(_expand_tp_values(token, direction))
-
-        # Relative TPs ("TP 1st: 70PIPS") anchor on the entry price; they
-        # can only be resolved when the signal states an entry.
-        pips_values = [float(v) for v in TP_PIPS_PATTERN.findall(text)]
-        if pips_values and entry_low is not None:
-            reference = (entry_low + entry_high) / 2
-            sign = 1 if direction == Direction.BUY else -1
-            take_profits.extend(
-                round(reference + sign * pips * GOLD_PIP_SIZE, 2)
-                for pips in pips_values
-            )
+        # Refuse unsupported units rather than silently dropping the target.
+        if re.search(r"\b(?:tp\d*|targets?|take\s*profits?)\b[^\n]*?\d\s*%", text, re.I):
+            return None
+        for token, unit in TP_PATTERN.findall(text):
+            if unit:
+                if entry is None:
+                    return None
+                sign = 1 if is_buy else -1
+                for part in token.split("/"):
+                    take_profits.append(round(entry + sign * float(part) * GOLD_PIP_SIZE, 2))
+            elif float(token.split("/")[0]) >= 100:
+                take_profits.extend(_expand_tp_values(token, direction))
+            else:
+                return None
         # de-duplicate while preserving order
         seen = set()
         take_profits = [tp for tp in take_profits if not (tp in seen or seen.add(tp))]
@@ -199,7 +226,7 @@ class SignalParser:
         # No "Entry:" keyword - look for a bare number/range on the direction's
         # own line, e.g. "gold sell 4455-60" (shorthand: "60" means "...60").
         # Stop before any SL/TP on the same line so those aren't mistaken for entry.
-        line = text[direction_match.end():].splitlines()[0]
+        line = text[direction_match.end():].partition("\n")[0]
         cutoff = len(line)
         for keyword_pattern in (SL_PATTERN, TP_PATTERN):
             keyword_match = keyword_pattern.search(line)

@@ -1,5 +1,6 @@
 import asyncio
 import logging
+import math
 import re
 from datetime import datetime, timedelta, timezone
 from typing import Awaitable, Callable, Optional
@@ -7,12 +8,13 @@ from typing import Awaitable, Callable, Optional
 from bot.aio import externally_cancelled
 from bot.broker.base import ExecutionClient
 from bot.config import Settings
+from bot.message_filter import confirms_new_signal
 from bot.models import Direction, TradeSignal
 from bot.position_monitor import PositionMonitor
 from bot.risk import resolve_lot_size, reward_risk_ratio, take_profits_for_trades
 from bot.risk_guards import DailyLossGuard
 from bot.trade_pause import TradePause
-from bot.signal_parser import GOLD_PIP_SIZE, SignalParser
+from bot.signal_parser import GOLD_PIP_SIZE, SignalParser, is_report
 
 logger = logging.getLogger(__name__)
 
@@ -153,15 +155,27 @@ class TradingEngine:
         except Exception:
             logger.exception("Failed to send trade-open notification")
 
-    def _simulate(self, signal: TradeSignal, source, reason: str, force: bool = False) -> None:
+    def _quote_error(self, signal, bid: float, ask: float) -> Optional[str]:
+        if not (0 < bid <= ask and math.isfinite(ask)):
+            return "invalid broker quote"
+        reference = ask if signal.direction == Direction.BUY else bid
+        limit = self.settings.max_signal_distance_pct
+        levels = [signal.entry_low, signal.entry_high, signal.entry,
+                  signal.stop_loss, *signal.take_profits]
+        for level in levels:
+            if level is not None and (not math.isfinite(level) or abs(level - reference) > reference * limit / 100):
+                return f"level {level} outside {limit}% of quote {reference}"
+        return None
+
+    async def _simulate(self, signal: TradeSignal, source, reason: str, force: bool = False) -> bool:
         """Paper-trade a signal the bot chose not to execute.
 
         `force` runs the simulation even when SIMULATE_SKIPPED_SIGNALS is off
         (used for simulate-only channels, which are always paper-traded)."""
         if self.simulator is None:
-            return
+            return False
         if not force and not self.settings.simulate_skipped_signals:
-            return
+            return False
         stop = signal.stop_loss
         if stop is None and signal.entry is not None:
             dist = self.settings.simulate_stop_loss_pips * GOLD_PIP_SIZE
@@ -169,10 +183,26 @@ class TradingEngine:
                 signal.entry + dist if signal.direction == Direction.SELL
                 else signal.entry - dist, 2,
             )
+        if signal.entry is None or stop is None or signal.primary_take_profit is None:
+            return False
+        candidate = signal.model_copy(update={"stop_loss": stop})
+        try:
+            quote = await asyncio.wait_for(
+                self.broker.get_current_price(self.settings.broker_symbol),
+                timeout=BROKER_CALL_TIMEOUT_SECONDS,
+            )
+            error = self._consistency_error(candidate) or self._quote_error(candidate, *quote)
+        except Exception:
+            logger.exception("Skipping simulation without a usable quote")
+            return False
+        if error:
+            logger.warning("Skipping simulation: %s", error)
+            return False
         self.simulator.add(
             source, self.settings.broker_symbol, signal.direction,
             signal.entry, stop, signal.primary_take_profit, reason,
         )
+        return True
 
     def _apply_fallback_stop_loss(self, signal: TradeSignal) -> TradeSignal:
         """Give a no-stop signal a synthetic stop so it can be traded safely.
@@ -227,7 +257,12 @@ class TradingEngine:
         message_id: Optional[int] = None,
         is_edit: bool = False,
     ) -> None:
-        if self.settings.honor_cancellations and CANCEL_PATTERN.search(text):
+        if is_report(text):
+            logger.info("Ignoring performance report or result from %s", source)
+            return
+        if CANCEL_PATTERN.search(text):
+            if not self.settings.honor_cancellations:
+                return
             # Cancellations are honoured even on an edit (a channel may edit a
             # signal to "cancelled"), and even for an already-traded message.
             await self._handle_cancellation(text, source)
@@ -276,6 +311,13 @@ class TradingEngine:
                     logger.exception("Failed to send pause-skip alert")
             return
 
+        if self.settings.local_signal_model:
+            if not await confirms_new_signal(text, self.settings.local_signal_model):
+                logger.warning("Local classifier did not confirm a new signal from %s", source)
+                return
+            if self.pause.is_paused():
+                return
+
         signal = self._apply_fallback_stop_loss(signal)
 
         rr = reward_risk_ratio(signal)
@@ -306,6 +348,23 @@ class TradingEngine:
             )
             return
 
+        inconsistency = self._consistency_error(signal)
+        if inconsistency is not None:
+            logger.error(
+                "Refusing inconsistent signal (%s) - likely a parse error: %s",
+                inconsistency, self.last_signal_summary,
+            )
+            if self.notify is not None:
+                try:
+                    await self.notify(
+                        f"⚠️ Autotrader ignored a signal that looks misparsed "
+                        f"({inconsistency}):\n{self.last_signal_summary}"
+                    )
+                except Exception:
+                    logger.exception("Failed to send inconsistent-signal alert")
+            await self._record_market(signal, "SKIPPED", source, "inconsistent", rr=rr)
+            return
+
         # Simulate-only channels are paper-traded and never sent to the broker,
         # so a new/untrusted channel can be vetted without risking money while
         # the rest trade live.
@@ -326,7 +385,9 @@ class TradingEngine:
                 "Simulate-only channel %s - paper-trading, NOT executing: %s",
                 source, self.last_signal_summary,
             )
-            self._simulate(signal, source, "simulate-only channel", force=True)
+            if not await self._simulate(signal, source, "simulate-only channel", force=True):
+                await self._record_market(signal, "SKIPPED", source, "invalid_simulation", rr=rr)
+                return
             await self._record_market(signal, "SIMULATED", source, "simulate_only", rr=rr)
             return
 
@@ -343,25 +404,8 @@ class TradingEngine:
                     )
                 except Exception:
                     logger.exception("Failed to send no-stop-loss alert")
-            self._simulate(signal, source, "no stop loss")
+            await self._simulate(signal, source, "no stop loss")
             await self._record_market(signal, "SKIPPED", source, "no_stop_loss", rr=rr)
-            return
-
-        inconsistency = self._consistency_error(signal)
-        if inconsistency is not None:
-            logger.error(
-                "Refusing inconsistent signal (%s) - likely a parse error: %s",
-                inconsistency, self.last_signal_summary,
-            )
-            if self.notify is not None:
-                try:
-                    await self.notify(
-                        f"⚠️ Autotrader ignored a signal that looks misparsed "
-                        f"({inconsistency}):\n{self.last_signal_summary}"
-                    )
-                except Exception:
-                    logger.exception("Failed to send inconsistent-signal alert")
-            await self._record_market(signal, "SKIPPED", source, "inconsistent", rr=rr)
             return
 
         if (
@@ -382,7 +426,7 @@ class TradingEngine:
                     )
                 except Exception:
                     logger.exception("Failed to send R:R-filter alert")
-            self._simulate(signal, source, "below R:R filter")
+            await self._simulate(signal, source, "below R:R filter")
             await self._record_market(signal, "SKIPPED", source, "low_rr", rr=rr)
             return
 
@@ -415,7 +459,7 @@ class TradingEngine:
                         )
                     except Exception:
                         logger.exception("Failed to send trend-filter alert")
-                self._simulate(signal, source, "against trend")
+                await self._simulate(signal, source, "against trend")
                 await self._record_market(signal, "SKIPPED", source, "trend", rr=rr)
                 return
             # shadow mode: log what it *would* skip, but still trade.
@@ -501,6 +545,8 @@ class TradingEngine:
         if signal is not None:
             # The cancellation quotes the signal's levels - match it exactly.
             fp = self._fingerprint(signal)
+            if fp in self._opened and self._opened[fp][2] != source:
+                return
             self._cancelled[fp] = now  # block (re-)trading this signal too
             record = self._opened.pop(fp, None)
             if record is not None:
@@ -511,9 +557,12 @@ class TradingEngine:
                 signal.direction, signal.symbol, len(closed),
             )
         else:
+            if re.search(r"\d", text):
+                # A failed parse of quoted levels must not close an unrelated order.
+                return
             # A contextless "close at entry" carries no levels. It refers to
             # the trade the channel just gave, so fall back to the most recent
-            # signal still open - preferring the same channel - and flatten it.
+            # signal still open from the same channel and flatten it.
             fp = self._most_recent_opened_fingerprint(source, now)
             if fp is not None:
                 matched = True
@@ -566,11 +615,10 @@ class TradingEngine:
         ]
         if not recent:
             return None
-        # Prefer a trade from the same channel; only if none, use any recent.
+        # A channel cannot cancel a different channel’s trade.
         if source is not None:
             same_source = [(ts, fp) for ts, fp, src in recent if src == source]
-            if same_source:
-                return max(same_source)[1]
+            return max(same_source)[1] if same_source else None
         return max((ts, fp) for ts, fp, _src in recent)[1]
 
     async def _flatten(self, position_ids: list[str]) -> list[str]:
@@ -784,7 +832,20 @@ class TradingEngine:
             state = {"order_attempted": False}
         volume = resolve_lot_size(self.settings)
         trade_tps = take_profits_for_trades(signal.take_profits, self.settings.trades_per_signal)
-        entry_price = await self._resolve_entry_price(signal)
+        bid, ask = await self.broker.get_current_price(self.settings.broker_symbol)
+        error = self._quote_error(signal, bid, ask)
+        if error:
+            logger.warning("Skipping order: %s", error)
+            await self._record_market(signal, "SKIPPED", source, "price_distance", rr=rr)
+            return
+        entry_price = self._resolve_entry_price(signal, bid, ask)
+        effective = entry_price if entry_price is not None else (
+            ask if signal.direction == Direction.BUY else bid
+        )
+        if any((tp <= effective if signal.direction == Direction.BUY else tp >= effective)
+               for tp in signal.take_profits):
+            logger.warning("Skipping order: target already passed at %s", effective)
+            return
         order_kind = "MARKET (in zone)" if entry_price is None else f"PENDING LIMIT @ {entry_price}"
 
         if self.settings.dry_run:
@@ -803,7 +864,7 @@ class TradingEngine:
             return
 
         if entry_price is None:
-            skip_reason = await self._market_entry_blocked_by_stop(signal)
+            skip_reason = self._market_entry_blocked_by_stop(signal, bid, ask)
             if skip_reason is not None:
                 logger.warning(
                     "Skipping market entry for safety - %s: %s",
@@ -895,9 +956,6 @@ class TradingEngine:
         # trade it" from the channel can close exactly these.
         self._record_opened(signal, placed_ids, source)
         self._journal_opened(signal, placed_ids, source, rr, volume)
-        await self._record_market(signal, "EXECUTED", source, position_ids=placed_ids, rr=rr)
-        await self._notify_trade_opened(signal, placed_ids, order_kind, volume, rr, source)
-
         # Only market fills (entry_price is None) are breakeven-managed; a
         # pending order isn't a position yet, so there's no ticket to move.
         if entry_price is None:
@@ -908,6 +966,10 @@ class TradingEngine:
             for oid in placed_ids:
                 if oid:
                     self.position_monitor.track_pending(oid, self.settings.broker_symbol)
+
+        # Register monitoring before optional I/O can exhaust the execution timeout.
+        await self._record_market(signal, "EXECUTED", source, position_ids=placed_ids, rr=rr)
+        await self._notify_trade_opened(signal, placed_ids, order_kind, volume, rr, source)
 
     def _register_breakeven(self, signal: TradeSignal, placed_ids: list[str]) -> None:
         if not self.settings.breakeven_after_tp1 or self.position_monitor is None:
@@ -981,26 +1043,17 @@ class TradingEngine:
         opposite = Direction.SELL if direction == Direction.BUY else Direction.BUY
         return any(p.direction == opposite for p in positions)
 
-    async def _market_entry_blocked_by_stop(self, signal: TradeSignal) -> Optional[str]:
+    def _market_entry_blocked_by_stop(self, signal: TradeSignal, bid: float, ask: float) -> Optional[str]:
         """For a market entry, returns a reason to skip when the live price has
         already reached/passed the stop (or is within the safety buffer), else
         None. Protects 'sell now'/'at market' signals and in-zone fills from
         opening a position that's already an instant or near-instant loss."""
-        if signal.stop_loss is None or self.settings.market_entry_min_stop_pips <= 0:
+        if signal.stop_loss is None:
             return None
-        buffer = self.settings.market_entry_min_stop_pips * GOLD_PIP_SIZE
-        try:
-            bid, ask = await asyncio.wait_for(
-                self.broker.get_current_price(self.settings.broker_symbol),
-                timeout=BROKER_CALL_TIMEOUT_SECONDS,
-            )
-        except Exception:
-            # Don't block on a price-read failure; a genuinely invalid stop
-            # would still be rejected by the broker.
-            logger.exception("Could not read price for the market-entry safety check")
-            return None
-        price = bid if signal.direction == Direction.SELL else ask
-        pips = self.settings.market_entry_min_stop_pips
+        pips = max(0, self.settings.market_entry_min_stop_pips)
+        buffer = pips * GOLD_PIP_SIZE
+        # Validate on the exit side of the spread, even with a zero buffer.
+        price = ask if signal.direction == Direction.SELL else bid
         if signal.direction == Direction.SELL and price >= signal.stop_loss - buffer:
             return (
                 f"price {price:.2f} is within {pips:.0f} pips of the sell stop "
@@ -1013,7 +1066,7 @@ class TradingEngine:
             )
         return None
 
-    async def _resolve_entry_price(self, signal: TradeSignal) -> Optional[float]:
+    def _resolve_entry_price(self, signal: TradeSignal, bid: float, ask: float) -> Optional[float]:
         """Decides whether to fire at market now or place a pending order.
 
         Returns None (market) if there's no entry zone, price is already
@@ -1026,7 +1079,6 @@ class TradingEngine:
         if signal.entry_low is None or signal.entry_high is None:
             return None
 
-        bid, ask = await self.broker.get_current_price(self.settings.broker_symbol)
         current_price = bid if signal.direction == Direction.SELL else ask
 
         if signal.entry_low <= current_price <= signal.entry_high:

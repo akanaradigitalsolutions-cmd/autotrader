@@ -64,6 +64,11 @@ class SignalSimulator:
     def add(self, source, symbol, direction, entry, stop_loss, take_profit, reason) -> None:
         if entry is None or stop_loss is None or take_profit is None:
             return
+        valid = (stop_loss < entry < take_profit if direction == Direction.BUY
+                 else take_profit < entry < stop_loss)
+        if not valid:
+            logger.warning("Rejected simulation with invalid stop or target")
+            return
         self._counter += 1
         sid = f"sim{self._counter}"
         self._open.append(
